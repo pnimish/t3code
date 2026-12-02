@@ -4,8 +4,6 @@ import {
   OrchestrationV2TurnItem,
   type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
-  type ThreadRepoWorktree,
-  type ThreadPullRequestKey,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -14,6 +12,8 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import {
   deriveThreadQueueWorkflowState,
   getUserQueuedThreadRuns,
+  resolveActiveThreadRun,
+  runStopRequested,
   type ThreadQueueWorkflowState,
 } from "./threadWorkflows.ts";
 import { deriveThreadTurnSubagents, type ThreadTurnSubagents } from "./threadSubagents.ts";
@@ -48,67 +48,6 @@ import { getProjectionArrayReplacementIndex } from "./orchestrationV2Projection.
 const EMPTY_VISIBLE_TURN_ITEMS: OrchestrationV2ThreadProjection["visibleTurnItems"] = Object.freeze(
   [],
 );
-const EMPTY_REPO_WORKTREES: ReadonlyArray<ThreadRepoWorktree> = Object.freeze([]);
-
-export type RepositoryTarget = Pick<ThreadRepoWorktree, "repository" | "worktreePath"> & {
-  readonly branch?: string;
-};
-
-export function childRepositoryTargets(
-  workspace: string | null,
-  children: ReadonlyArray<string> | undefined,
-  items: ReadonlyArray<ThreadStructureVisibleTurnItem>,
-): RepositoryTarget[] {
-  if (!workspace || !children?.length) return [];
-  const prefix = workspace.replaceAll("\\", "/").replace(/\/+$/, "") + "/";
-  const touched = new Set<string>();
-  for (let index = items.length - 1; index >= 0; index--) {
-    const { item } = items[index]!;
-    if (item.type !== "file_change") continue;
-    for (const file of [item.fileName, ...(item.changes ?? []).map((change) => change.path)]) {
-      const normalized = file.replaceAll("\\", "/");
-      const relative = normalized.startsWith(prefix)
-        ? normalized.slice(prefix.length)
-        : normalized.replace(/^\.\//, "");
-      const name = relative.split("/")[0];
-      if (name && children.includes(name)) touched.add(name);
-    }
-  }
-  return [...new Set([...touched, ...children])].map((repository) => ({
-    repository,
-    worktreePath:
-      workspace.replace(/[\\/]+$/, "") + (workspace.includes("\\") ? "\\" : "/") + repository,
-  }));
-}
-
-/**
- * The repository worktree a thread's Changes and Git actions use, or null for its own workspace.
- * `selection` is a worktree path, null for the workspace, or undefined for no choice; without
- * one, a non-Git workspace prefers a linked PR repository, then its first repository worktree.
- */
-export function resolveSelectedRepoWorktree<T extends RepositoryTarget>(input: {
-  readonly repoWorktrees: ReadonlyArray<T>;
-  readonly selection: string | null | undefined;
-  readonly workspaceIsRepository: boolean;
-  readonly pullRequests?: ReadonlyArray<Pick<ThreadPullRequestKey, "repository">>;
-}): T | null {
-  if (input.selection === null) return null;
-  const chosen =
-    input.selection === undefined
-      ? undefined
-      : input.repoWorktrees.find((entry) => entry.worktreePath === input.selection);
-  if (chosen !== undefined) return chosen;
-  if (input.workspaceIsRepository) return null;
-  for (const pullRequest of input.pullRequests ?? []) {
-    const repositoryName = pullRequest.repository.split("/").at(-1);
-    const linked = input.repoWorktrees.find(
-      (entry) => entry.repository === pullRequest.repository || entry.repository === repositoryName,
-    );
-    if (linked !== undefined) return linked;
-  }
-  return input.repoWorktrees[0] ?? null;
-}
-
 const EMPTY_THREAD_STRUCTURE_TURN_ITEMS: ReadonlyArray<ThreadStructureVisibleTurnItem> =
   Object.freeze([]);
 const EMPTY_CHECKPOINT_SUMMARIES: ReadonlyArray<ThreadCheckpointSummary> = Object.freeze([]);
@@ -169,6 +108,7 @@ function queueWorkflowStatesEqual(
     left.queuedRuns.every(
       (queued, index) =>
         queued.run === right.queuedRuns[index]!.run &&
+        queued.stopBlocksPromotion === right.queuedRuns[index]!.stopBlocksPromotion &&
         queued.message === right.queuedRuns[index]!.message,
     )
   );
@@ -282,10 +222,6 @@ function sameVisibleTurnItemStructure(before: VisibleTurnItem, after: VisibleTur
   );
 }
 
-function isStreamingAssistantMessage(visibleItem: VisibleTurnItem): boolean {
-  return visibleItem.item.type === "assistant_message" && visibleItem.item.streaming;
-}
-
 /** Whether `next` only streams more text into assistant messages that were already streaming. */
 function sameApartFromStreamedAssistantText(
   previous: OrchestrationV2ThreadProjection["visibleTurnItems"],
@@ -296,8 +232,12 @@ function sameApartFromStreamedAssistantText(
     next,
     (before, after) =>
       before === after ||
-      (isStreamingAssistantMessage(before) &&
-        isStreamingAssistantMessage(after) &&
+      (before.item.type === "assistant_message" &&
+        before.item.streaming &&
+        after.item.type === "assistant_message" &&
+        after.item.streaming &&
+        // An empty message can be absent from the feed until its first visible text.
+        (before.item.text.trim().length === 0) === (after.item.text.trim().length === 0) &&
         sameVisibleTurnItemStructure(before, after)),
   );
 }
@@ -480,14 +420,26 @@ export function createEnvironmentThreadDetailAtoms<E>(
       OrchestrationV2ThreadProjection,
       "thread" | "runs" | "messages" | "providerThreads" | "providerSessions" | "providerTurns"
     > | null = null;
+    let previousStopRequested = false;
+    let previousStructure: EnvironmentThreadStructure | null = null;
+    let stopRequested = false;
     let value: ThreadQueueWorkflowState | null = null;
     return Atom.make((get) => {
       const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      // The structure holds through streamed text, so Stop is checked without a scan per chunk.
+      const structure = get(quietThreadAtomFamily(key));
+      if (structure !== previousStructure) {
+        previousStructure = structure;
+        stopRequested =
+          structure !== null &&
+          runStopRequested(structure.projection, resolveActiveThreadRun(structure.projection)?.id);
+      }
       if (projection === null) {
         previous = null;
         value = null;
       } else if (
         previous === null ||
+        stopRequested !== previousStopRequested ||
         projection.thread !== previous.thread ||
         projection.runs !== previous.runs ||
         projection.messages !== previous.messages ||
@@ -500,6 +452,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
         const { thread, runs, messages, providerThreads, providerSessions, providerTurns } =
           projection;
         previous = { thread, runs, messages, providerThreads, providerSessions, providerTurns };
+        previousStopRequested = stopRequested;
       }
       return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`));
@@ -568,7 +521,10 @@ export function createEnvironmentThreadDetailAtoms<E>(
   });
 
   const checkpointSummariesAtomFamily = Atom.family((key: string) => {
-    let previous: Pick<OrchestrationV2ThreadProjection, "checkpoints" | "messages"> | null = null;
+    let previous: Pick<
+      OrchestrationV2ThreadProjection,
+      "checkpoints" | "checkpointScopes" | "messages"
+    > | null = null;
     let value = EMPTY_CHECKPOINT_SUMMARIES;
     return Atom.make((get) => {
       const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
@@ -577,19 +533,21 @@ export function createEnvironmentThreadDetailAtoms<E>(
         value = EMPTY_CHECKPOINT_SUMMARIES;
       } else if (
         projection.checkpoints !== previous?.checkpoints ||
+        projection.checkpointScopes !== previous?.checkpointScopes ||
         projection.messages !== previous?.messages
       ) {
-        const { checkpoints, messages } = projection;
-        const next = deriveThreadCheckpointSummaries({ checkpoints, messages });
+        const { checkpoints, checkpointScopes, messages } = projection;
+        const next = deriveThreadCheckpointSummaries({ checkpoints, checkpointScopes, messages });
         // The same checkpoints give the same summaries; messages only pick each assistant message.
         if (
           checkpoints !== previous?.checkpoints ||
+          checkpointScopes !== previous?.checkpointScopes ||
           next.some(
             (summary, index) => summary.assistantMessageId !== value[index]?.assistantMessageId,
           )
         )
           value = next;
-        previous = { checkpoints, messages };
+        previous = { checkpoints, checkpointScopes, messages };
       }
       return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-checkpoint-summaries:${key}`));
@@ -611,22 +569,6 @@ export function createEnvironmentThreadDetailAtoms<E>(
       (get) =>
         Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.thread.worktreePath ?? null,
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`)),
-  );
-  // The thread record keeps its identity across streamed items, so this only
-  // changes when a repository worktree is attached or detached.
-  const repoWorktreesAtomFamily = Atom.family((key: string) =>
-    Atom.make(
-      (get) =>
-        Option.getOrNull(get(threadStateValueAtomFamily(key)).data)?.thread.repoWorktrees ??
-        EMPTY_REPO_WORKTREES,
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-repo-worktrees:${key}`)),
-  );
-  // A view choice, kept for the session like the selected diff scope.
-  const repoWorktreeSelectionAtomFamily = Atom.family((key: string) =>
-    Atom.make<string | null | undefined>(undefined).pipe(
-      Atom.keepAlive,
-      Atom.withLabel(`environment-thread-repo-worktree-selection:${key}`),
-    ),
   );
   const pendingRequestsAtomFamily = Atom.family((key: string) => {
     let previous: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems"> | null =
@@ -699,9 +641,6 @@ export function createEnvironmentThreadDetailAtoms<E>(
 
   return {
     worktreePathAtom: (ref: ScopedThreadRef) => worktreePathAtomFamily(threadKey(ref)),
-    repoWorktreesAtom: (ref: ScopedThreadRef) => repoWorktreesAtomFamily(threadKey(ref)),
-    repoWorktreeSelectionAtom: (ref: ScopedThreadRef) =>
-      repoWorktreeSelectionAtomFamily(threadKey(ref)),
     workspaceMutationIdAtom: (ref: ScopedThreadRef) =>
       workspaceMutationIdAtomFamily(threadKey(ref)),
     updatedAtAtom: (ref: ScopedThreadRef) => updatedAtAtomFamily(threadKey(ref)),

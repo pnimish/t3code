@@ -64,8 +64,7 @@ function layerFor(input: {
         }),
       ),
     ),
-    Layer.provideMerge(NodeCrypto.layer),
-    Layer.provideMerge(NodeServices.layer),
+    Layer.provideMerge(Layer.merge(NodeCrypto.layer, NodeServices.layer)),
   );
 }
 
@@ -82,7 +81,6 @@ it.effect("excludes ready checkpoints from rolled-back runs", () => {
           ...projection.checkpoints[0]!,
           scopeId: firstScopeId,
           runId: firstRunId,
-          ordinalWithinScope: 1,
           appRunOrdinal: 1,
           ref: CheckpointRef.make("refs/t3/test/first"),
         },
@@ -191,58 +189,6 @@ it.effect.each([false, true])(
     }).pipe(Effect.provide(layer));
   },
 );
-
-it.effect("keeps a repository worktree detached before the last turn in the full diff", () => {
-  const alpha = (ordinal: number) => ({
-    repository: "alpha",
-    repositoryPath: "/folder/alpha",
-    worktreePath: "/worktrees/alpha/work",
-    branch: "work",
-    pathPrefix: "alpha",
-    ref: CheckpointRef.make(`refs/t3/test/alpha/${ordinal}`),
-    status: "ready" as const,
-  });
-  const checkpoint = (ordinalWithinScope: number, runId: RunId | null) => ({
-    scopeId: firstScopeId,
-    runId,
-    ordinalWithinScope,
-    appRunOrdinal: runId === null ? null : ordinalWithinScope,
-    status: "ready" as const,
-    ref: CheckpointRef.make(`refs/t3/test/ordinal/${ordinalWithinScope}`),
-  });
-  const diffCheckpoints = vi.fn((input: CheckpointStore.DiffCheckpointsInput) =>
-    Effect.succeed(`diff from ${input.cwd}\n`),
-  );
-  const layer = layerFor({
-    projection: Effect.succeed({
-      runs: [
-        { id: firstRunId, ordinal: 1, status: "completed" },
-        { id: secondRunId, ordinal: 2, status: "completed" },
-      ],
-      checkpointScopes: [{ id: firstScopeId, runId: secondRunId, kind: "root_run", cwd: "/repo" }],
-      // The thread detached alpha after turn 1, so turn 2 lists no repositories.
-      checkpoints: [
-        { ...checkpoint(0, null), workspaceStatus: "ready", repositories: [alpha(0)] },
-        { ...checkpoint(1, firstRunId), workspaceStatus: "ready", repositories: [alpha(1)] },
-        checkpoint(2, secondRunId),
-      ],
-    } satisfies ProjectionCheckpointContext),
-    diffCheckpoints,
-  });
-
-  return Effect.gen(function* () {
-    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    const result = yield* query.getFullThreadDiff({ threadId, toTurnCount: 2 });
-
-    assert.strictEqual(result.diff, "diff from /repo\ndiff from /folder/alpha\n");
-    assert.deepEqual(
-      diffCheckpoints.mock.calls
-        .filter(([input]) => input.pathPrefix !== undefined)
-        .map(([input]) => [input.fromCheckpointRef, input.toCheckpointRef]),
-      [["refs/t3/test/alpha/0", "refs/t3/test/alpha/1"]],
-    );
-  }).pipe(Effect.provide(layer));
-});
 
 const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
 const layerStore = CheckpointStore.layer.pipe(
@@ -373,6 +319,8 @@ it.effect("truncates a storage-cut UTF-8 character without replacement text", ()
     const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
     assert.isAtMost(Buffer.byteLength(result.diff), 10_000_000);
     assert.isTrue(result.diff === `${prefix}\n\n[truncated]`);
+    // A thread without tracked repositories keeps the payload it always had.
+    assert.notProperty(result, "repositories");
   }).pipe(Effect.provide(layer));
 });
 
@@ -395,5 +343,93 @@ it.effect("preserves an exact-fit filtered patch across batches without a marker
     const result = yield* query.getFullThreadDiff({ threadId, toTurnCount: 2 });
     assert.isTrue(result.diff === patches.join(""));
     assert.strictEqual(patchReads, 2);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("adds a patch for each tracked repository that changed in the range", () => {
+  const projection = makeProjection();
+  const repository = (name: string, cwd: string, ordinals: ReadonlyArray<number>) => {
+    const id = CheckpointScopeId.make(`scope:checkpoint-diff-v2:${name}`);
+    return {
+      scope: {
+        id,
+        runId: firstRunId,
+        kind: "manual" as const,
+        cwd,
+        label: name,
+        repositoryPath: cwd,
+      },
+      checkpoints: ordinals.map((ordinalWithinScope) => ({
+        scopeId: id,
+        runId: ordinalWithinScope === 2 ? secondRunId : null,
+        ordinalWithinScope,
+        appRunOrdinal: null,
+        status: "ready" as const,
+        ref: CheckpointRef.make(`refs/t3/test/${name}/${ordinalWithinScope}`),
+      })),
+    };
+  };
+  const sibling = repository("shared", "/work/shared", [1, 2]);
+  // Nothing before the range's end, so there is no patch to make.
+  const nested = repository("ui", "/work/app/packages/ui", [2]);
+  // Became a repository after the range, so the thread's own patch still covers its folder.
+  const later = repository("later", "/work/app/packages/later", [3]);
+  const diffCheckpoints = vi.fn((input: CheckpointStore.DiffCheckpointsInput) =>
+    Effect.succeed(input.format === "numstat" ? "1\t0\tfile.ts\0" : `patch of ${input.cwd}`),
+  );
+  const layer = layerFor({
+    projection: Effect.succeed({
+      ...projection,
+      checkpointScopes: [
+        ...projection.checkpointScopes.map((scope) => ({ ...scope, cwd: "/work/app" })),
+        sibling.scope,
+        nested.scope,
+        later.scope,
+      ],
+      checkpoints: [
+        ...projection.checkpoints,
+        ...sibling.checkpoints,
+        ...nested.checkpoints,
+        ...later.checkpoints,
+      ],
+    }),
+    diffCheckpoints,
+  });
+  return Effect.gen(function* () {
+    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+    const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
+    assert.deepEqual(result.repositories, [
+      {
+        name: "shared",
+        repositoryPath: "/work/shared",
+        relativePath: "../shared",
+        diff: "patch of /work/shared",
+      },
+    ]);
+    // The thread's own patch leaves the folder of the repository inside it alone.
+    assert.strictEqual(result.diff, "patch of /work/app");
+    assert.deepEqual(
+      diffCheckpoints.mock.calls.find(([input]) => input.cwd === "/work/app")?.[0].excludePaths,
+      ["packages/ui"],
+    );
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("answers a turn in a folder that is not a repository with an empty patch", () => {
+  const projection = makeProjection();
+  const layer = layerFor({
+    projection: Effect.succeed({
+      ...projection,
+      checkpoints: projection.checkpoints.map((checkpoint) => ({
+        ...checkpoint,
+        status: "missing" as const,
+      })),
+    }),
+  });
+  return Effect.gen(function* () {
+    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+    const result = yield* query.getFullThreadDiff({ threadId, toTurnCount: 2 });
+    assert.strictEqual(result.diff, "");
+    assert.isUndefined(result.repositories);
   }).pipe(Effect.provide(layer));
 });

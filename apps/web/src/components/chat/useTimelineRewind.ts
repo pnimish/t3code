@@ -8,7 +8,6 @@ import type { SessionPhase } from "../../types";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   AuthOrchestrationOperateScope,
-  CommandId,
   type EnvironmentId,
   type MessageId,
   type ScopedThreadRef,
@@ -16,8 +15,7 @@ import {
   type RunId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -25,7 +23,7 @@ import {
 import { readLocalApi } from "../../localApi";
 import { findRevertCheckpoint } from "../../session-logic";
 import { type ChatMessage } from "../../types";
-import { newThreadId, randomUUID } from "~/lib/utils";
+import { newThreadId } from "~/lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { threadEnvironment } from "../../state/threads";
@@ -37,9 +35,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { rewindToMessage } from "./chatViewSend";
-import { fileRestoreRetryApplies, makeThreadErrorSetter } from "../ChatView.logic";
-
-type RevertCheckpoint = ReturnType<typeof findRevertCheckpoint>;
+import { makeThreadErrorSetter } from "../ChatView.logic";
 interface TimelineRewindInput {
   readonly environmentId: EnvironmentId;
   readonly routeThreadRef: ScopedThreadRef;
@@ -85,6 +81,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
     setThreadError,
   } = input;
   const navigate = useNavigate();
+  const router = useRouter();
   const createAttachmentAssetUrl = useAtomQueryRunner(assetEnvironment.createUrl, {
     reportFailure: false,
     refresh: true,
@@ -96,39 +93,6 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   const forkThreadFromRun = useAtomCommand(threadEnvironment.forkFromRun, {
     reportFailure: false,
   });
-  // The conversation already went back to `turnCount`; trying again restores its files.
-  const [fileRestoreRetry, setFileRestoreRetry] = useState<{
-    turnCount: number;
-    checkpoint: RevertCheckpoint;
-    message: string;
-    routeThreadKey: string;
-  } | null>(null);
-  if (fileRestoreRetry && fileRestoreRetry.routeThreadKey !== routeThreadKey) {
-    setFileRestoreRetry(null);
-  }
-  const currentFileRestoreRetry =
-    fileRestoreRetry !== null &&
-    fileRestoreRetryApplies(serverProjection?.runs ?? [], fileRestoreRetry.turnCount)
-      ? fileRestoreRetry
-      : null;
-  // A retry that nothing awaits reports its failure once the server gives up.
-  const watchedRetriesRef = useRef(
-    new Map<CommandId, { readonly turnCount: number; readonly checkpoint: RevertCheckpoint }>(),
-  );
-  const rollbackFailure = serverProjection?.thread.rollbackFailure ?? null;
-  const onRollbackFailure = useStableCallback(
-    (failure: { readonly requestId: CommandId; readonly message: string }) => {
-      const retry = watchedRetriesRef.current.get(failure.requestId);
-      if (!activeThread || retry === undefined) return;
-      watchedRetriesRef.current.delete(failure.requestId);
-      setThreadError(activeThread.id, failure.message);
-      setFileRestoreRetry({ ...retry, message: failure.message, routeThreadKey });
-    },
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports the server-recorded failure of a retry this client started
-  useEffect(() => {
-    if (rollbackFailure !== null) onRollbackFailure(rollbackFailure);
-  }, [rollbackFailure, onRollbackFailure]);
 
   const onRevertToTurnCount = async (
     turnCount: number,
@@ -161,9 +125,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       setThreadError(
         activeThread.id,
         m(
-          msg("Reconnect {environment} before reverting checkpoints.", {
-            environment: activeEnvironmentUnavailableLabel,
-          }),
+          msg`Reconnect ${{ environment: activeEnvironmentUnavailableLabel }} before reverting checkpoints.`,
         ),
       );
       return;
@@ -184,8 +146,6 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       rewindingThreadKeys: new Set(store.rewindingThreadKeys).add(routeThreadKey),
     }));
     setThreadError(activeThread.id, null);
-    // Keep the live checkpoint identity when command context refetches a bounded window.
-    const checkpoint = findRevertCheckpoint(serverProjection?.checkpoints ?? [], turnCount);
     const rewind = await rewindToMessage({
       message,
       environmentId,
@@ -193,7 +153,8 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       threadId: activeThread.id,
       turnCount,
       restoreFiles,
-      checkpoint,
+      // Keep the live checkpoint identity when command context refetches a bounded window.
+      checkpoint: findRevertCheckpoint(serverProjection, turnCount),
       draftTarget: composerDraftTarget,
       composerHasPendingAttachments: composerRef.current?.hasPendingAttachments() === true,
       createAssetUrl: createAttachmentAssetUrl,
@@ -216,18 +177,6 @@ export function useTimelineRewind(input: TimelineRewindInput) {
         if (currentRouteThreadKeyRef.current === routeThreadKey) composerRef.current?.focusAtEnd();
       });
     }
-    if (rewind.fileRestoreFailure !== null) {
-      setThreadError(activeThread.id, rewind.fileRestoreFailure);
-      // Trying again restores files, which a rewind that kept them must not do.
-      if (restoreFiles) {
-        setFileRestoreRetry({
-          turnCount,
-          checkpoint,
-          message: rewind.fileRestoreFailure,
-          routeThreadKey,
-        });
-      }
-    }
   };
   const onRevertToTurnCountStable = useStableCallback(onRevertToTurnCount);
   const onConfirmRevert = (turnCount: number, messageId: MessageId, restoreFiles: boolean) => {
@@ -235,56 +184,12 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   };
   const onConfirmRevertStable = useStableCallback(onConfirmRevert);
 
-  const onRetryFileRestore = async () => {
-    if (!currentFileRestoreRetry || !activeThread || isRevertingCheckpoint) return;
-    if (activeEnvironmentUnavailable && activeEnvironmentUnavailableLabel) {
-      const message = `Reconnect ${activeEnvironmentUnavailableLabel} before restoring files.`;
-      setThreadError(activeThread.id, message);
-      // The banner offers Try again only while it shows the retry's message.
-      setFileRestoreRetry({ ...currentFileRestoreRetry, message });
-      return;
-    }
-    const { turnCount, checkpoint } = currentFileRestoreRetry;
-    setFileRestoreRetry(null);
-    setThreadError(activeThread.id, null);
-    useComposerDraftStore.setState((store) => ({
-      rewindingThreadKeys: new Set(store.rewindingThreadKeys).add(routeThreadKey),
-    }));
-    const commandId = CommandId.make(randomUUID());
-    watchedRetriesRef.current.set(commandId, { turnCount, checkpoint });
-    const result = await revertThreadCheckpoint({
-      environmentId,
-      input: {
-        commandId,
-        threadId: activeThread.id,
-        turnCount,
-        restoreFiles: true,
-        ...(checkpoint === undefined
-          ? {}
-          : { checkpointId: checkpoint.id, scopeId: checkpoint.scopeId }),
-      },
-    });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      watchedRetriesRef.current.delete(commandId);
-      const error = squashAtomCommandFailure(result);
-      const message = error instanceof Error ? error.message : "Failed to restore files.";
-      setThreadError(activeThread.id, message);
-      setFileRestoreRetry({ turnCount, checkpoint, message, routeThreadKey });
-    }
-    useComposerDraftStore.setState((store) => {
-      const remaining = new Set(store.rewindingThreadKeys);
-      remaining.delete(routeThreadKey);
-      return { rewindingThreadKeys: remaining };
-    });
-  };
-  const onRetryFileRestoreStable = useStableCallback(onRetryFileRestore);
-  const clearFileRestoreRetryStable = useStableCallback(() => setFileRestoreRetry(null));
-
   const onForkFromRun = async (input: {
     readonly sourceThreadId: ThreadId;
     readonly runId: RunId;
   }) => {
     if (!activeThread || activeEnvironmentUnavailable) return;
+    const sourcePathname = (router.state.resolvedLocation ?? router.state.location).pathname;
     const targetThreadId = newThreadId();
     const targetThreadRef = scopeThreadRef(environmentId, targetThreadId);
     const result = await forkThreadFromRun({
@@ -293,7 +198,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
         sourceThreadId: input.sourceThreadId,
         targetThreadId,
         runId: input.runId,
-        title: `${activeThread.title} fork`,
+        title: m(msg`${{ title: activeThread.title }} fork`),
       },
     });
     if (result._tag === "Failure") {
@@ -318,6 +223,8 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       );
       return;
     }
+    // The source is the chat on screen; latestLocation also holds a pending navigation away from it.
+    if (router.latestLocation.pathname !== sourcePathname) return;
     await navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(targetThreadRef),
@@ -332,8 +239,5 @@ export function useTimelineRewind(input: TimelineRewindInput) {
     onConfirmRevertStable,
     onForkFromRunStable,
     onRevertTimelineTurnStable,
-    fileRestoreRetryMessage: currentFileRestoreRetry?.message ?? null,
-    onRetryFileRestoreStable,
-    clearFileRestoreRetryStable,
   };
 }

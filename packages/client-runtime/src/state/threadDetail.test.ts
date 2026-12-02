@@ -13,7 +13,6 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
-  type ThreadRepoWorktree,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -26,8 +25,6 @@ import type { ThreadStructureVisibleTurnItem } from "./models.ts";
 import {
   createEnvironmentThreadDetailAtoms,
   deriveWorkspaceMutationId,
-  childRepositoryTargets,
-  resolveSelectedRepoWorktree,
   sameThreadStructure,
 } from "./threadDetail.ts";
 import { mergeOlderHistoryIntoProjection } from "./threadHistoryMerge.ts";
@@ -245,7 +242,7 @@ describe("timelineVisibleTurnItemsAtom", () => {
     const stateAtom = Atom.make(
       AsyncResult.success({
         ...EMPTY_ENVIRONMENT_THREAD_STATE,
-        data: Option.some<OrchestrationV2ThreadProjection>(withItem(assistant)),
+        data: Option.some<OrchestrationV2ThreadProjection>(withItem({ ...assistant, text: " " })),
       }),
     );
     const details = createEnvironmentThreadDetailAtoms(() => stateAtom);
@@ -262,7 +259,11 @@ describe("timelineVisibleTurnItemsAtom", () => {
           data: Option.some(withItem(item, later)),
         }),
       );
+    const blank = registry.get(timelineAtom);
+    push({ ...assistant, text: "Hel", updatedAt: later });
     const first = registry.get(timelineAtom);
+    expect(first).not.toBe(blank);
+    expect(first[0]?.item).toMatchObject({ text: "Hel", streaming: true });
 
     push({ ...assistant, text: "Hello", updatedAt: later });
     expect(registry.get(timelineAtom)).toBe(first);
@@ -448,6 +449,42 @@ describe("derived thread state through a streamed message", () => {
   });
 });
 
+it("blocks promoting a queued message when only the Stop marker arrives", () => {
+  const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
+  const running = {
+    ...v2Projection,
+    thread: { ...v2Projection.thread, activeProviderThreadId: "provider-thread" },
+    runs: [
+      { id: "active", ordinal: 1, status: "running", userMessageId: "first", activeAttemptId: "a" },
+      { id: "queued", ordinal: 2, status: "queued", userMessageId: "second" },
+    ],
+    providerThreads: [{ id: "provider-thread", providerSessionId: "session" }],
+    providerSessions: [
+      {
+        id: "session",
+        status: "running",
+        capabilities: { turns: { supportsActiveSteering: true } },
+      },
+    ],
+    providerTurns: [{ runAttemptId: "a", status: "running" }],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const state = (projection: OrchestrationV2ThreadProjection) =>
+    AsyncResult.success({ ...EMPTY_ENVIRONMENT_THREAD_STATE, data: Option.some(projection) });
+  const stateAtom = Atom.make(state(running));
+  const queue = createEnvironmentThreadDetailAtoms(() => stateAtom).queueWorkflowAtom(ref);
+  const registry = AtomRegistry.make();
+  registry.mount(queue);
+  expect(registry.get(queue)?.queuedRuns[0]?.stopBlocksPromotion).toBe(false);
+
+  const stop = {
+    runId: "active",
+    type: "run_interrupt_request",
+  } as unknown as OrchestrationV2TurnItem;
+  registry.set(stateAtom, state({ ...running, turnItems: [stop] }));
+  expect(registry.get(queue)?.queuedRuns[0]?.stopBlocksPromotion).toBe(true);
+  registry.dispose();
+});
+
 function replaceItem(projection: OrchestrationV2ThreadProjection, item: OrchestrationV2TurnItem) {
   return applyOrchestrationV2ProjectionEvent(projection, {
     id: EventId.make(`event-${item.id}`),
@@ -553,122 +590,5 @@ describe("deriveWorkspaceMutationId", () => {
     expect(deriveWorkspaceMutationId([item("reply", "assistant_message", "completed")], null)).toBe(
       null,
     );
-  });
-});
-
-describe("resolveSelectedRepoWorktree", () => {
-  const repoWorktree = (repository: string): ThreadRepoWorktree => ({
-    repository,
-    repositoryPath: `/folder/${repository}`,
-    worktreePath: `/worktrees/${repository}/work`,
-    branch: "t3/work",
-    baseRef: "main",
-    origin: "created",
-    attachedAt: "2026-11-04T00:00:00.000Z",
-  });
-  const repoWorktrees = [repoWorktree("alpha"), repoWorktree("beta")];
-
-  it("selects the checkout edited by the thread before a PR exists", () => {
-    const edits = ["web/older.ts", "/folder/auth/model/page.py", "/elsewhere/web/outside.ts"].map(
-      (fileName) => ({ item: { type: "file_change", fileName } }) as ThreadStructureVisibleTurnItem,
-    );
-    const targets = childRepositoryTargets("/folder", ["admin", "auth", "web"], edits);
-    expect(targets.map((entry) => entry.worktreePath)).toEqual([
-      "/folder/auth",
-      "/folder/web",
-      "/folder/admin",
-    ]);
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees: targets,
-        selection: "/folder/web",
-        workspaceIsRepository: false,
-      })?.repository,
-    ).toBe("web");
-  });
-
-  it("shows a repository's changes when the folder itself is not a Git repository", () => {
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees,
-        selection: undefined,
-        workspaceIsRepository: false,
-      })?.repository,
-    ).toBe("alpha");
-  });
-
-  it("prefers repositories linked to pull requests over directory and edit order", () => {
-    const targets = childRepositoryTargets("/folder", ["admin", "auth", "web"], []);
-    const pullRequests = [{ repository: "ck12/web" }, { repository: "ck12/auth" }];
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees: targets,
-        selection: undefined,
-        workspaceIsRepository: false,
-        pullRequests,
-      })?.repository,
-    ).toBe("web");
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees: targets,
-        selection: "/folder/auth",
-        workspaceIsRepository: false,
-        pullRequests,
-      })?.repository,
-    ).toBe("auth");
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees: targets,
-        selection: null,
-        workspaceIsRepository: false,
-        pullRequests,
-      }),
-    ).toBeNull();
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees: targets,
-        selection: undefined,
-        workspaceIsRepository: false,
-        pullRequests: [{ repository: "ck12/unknown" }],
-      })?.repository,
-    ).toBe("admin");
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees,
-        selection: undefined,
-        workspaceIsRepository: false,
-        pullRequests: [{ repository: "ck12/beta" }],
-      })?.repository,
-    ).toBe("beta");
-  });
-
-  it("keeps a Git workspace until the user chooses a repository", () => {
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees,
-        selection: undefined,
-        workspaceIsRepository: true,
-      }),
-    ).toBeNull();
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees,
-        selection: "/worktrees/beta/work",
-        workspaceIsRepository: true,
-      })?.repository,
-    ).toBe("beta");
-  });
-
-  it("honors choosing the workspace, and forgets a choice the thread detached", () => {
-    expect(
-      resolveSelectedRepoWorktree({ repoWorktrees, selection: null, workspaceIsRepository: false }),
-    ).toBeNull();
-    expect(
-      resolveSelectedRepoWorktree({
-        repoWorktrees,
-        selection: "/worktrees/gone/work",
-        workspaceIsRepository: false,
-      })?.repository,
-    ).toBe("alpha");
   });
 });

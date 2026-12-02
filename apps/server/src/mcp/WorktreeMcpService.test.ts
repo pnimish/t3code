@@ -23,7 +23,6 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
-import * as RepoWorktreeService from "../git/RepoWorktreeService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ServerConfig from "../config.ts";
 import {
@@ -36,6 +35,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ServerSettings from "../serverSettings.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 
 const environmentId = EnvironmentId.make("environment-worktree-test");
@@ -71,6 +71,8 @@ const makeProjection = (overrides: ThreadFixture = {}): OrchestrationV2ThreadPro
       id: threadId,
       projectId,
       title: "Worktree test thread",
+      runtimeMode: "full-access",
+      interactionMode: "default",
       branch: null,
       worktreePath: null,
       archivedAt: null,
@@ -114,8 +116,6 @@ interface HarnessOptions {
   readonly fetchWorktreeBaseFails?: boolean;
   readonly worktreeBaseMissing?: boolean;
   readonly removeWorktreeFails?: boolean;
-  /** Another thread attached the new checkout before the rollback. */
-  readonly removalRefusedInUse?: boolean;
   readonly deleteLocalBranchFails?: boolean;
   readonly createWorktreeGate?: Effect.Effect<void>;
   readonly existsFails?: boolean;
@@ -313,21 +313,13 @@ const makeHarness = (options: HarnessOptions = {}) => {
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
           runForThread,
         } satisfies Partial<ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]>),
+        Layer.mock(TaskFolders.TaskFolders)({
+          plan: () => Effect.succeed(null),
+          find: () => Effect.succeed(null),
+        }),
         Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
           refreshStatus,
         } satisfies Partial<VcsStatusBroadcaster.VcsStatusBroadcaster["Service"]>),
-        Layer.mock(RepoWorktreeService.RepoWorktreeService)({
-          removeWorktree: (input) =>
-            options.removalRefusedInUse
-              ? Effect.fail(
-                  new RepoWorktreeService.RepoWorktreeInUseError({
-                    path: input.path,
-                    threadId: "thread-folder",
-                    threadTitle: "Folder thread",
-                  }),
-                )
-              : removeWorktree(input),
-        }),
         NodeServices.layer,
         NodeCrypto.layer,
         options.existsFails
@@ -629,16 +621,6 @@ describe("t3_worktree_handoff", () => {
       expect(harness.runForThread).toHaveBeenCalledTimes(1);
     }),
   );
-
-  it.effect("keeps the checkout and branch when another thread attached them first", () => {
-    const harness = makeHarness({ dispatchFails: true, removalRefusedInUse: true });
-    return Effect.gen(function* () {
-      const exit = yield* Effect.exit(runHandoff(harness, { branch: "feature/attached-race" }));
-      expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
-      expect(harness.removeWorktree).not.toHaveBeenCalled();
-      expect(harness.deleteLocalBranch).not.toHaveBeenCalled();
-    });
-  });
 
   it.effect("creates the worktree in the managed directory even when a call names a path", () => {
     const harness = makeHarness();

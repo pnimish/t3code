@@ -23,10 +23,14 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 const layerProjection = Layer.mergeAll(
-  ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+  ProjectionStore.layer.pipe(
+    Layer.provide(NodeCrypto.layer),
+    Layer.provideMerge(SqlitePersistence.layerMemory),
+  ),
   SqlitePersistence.layerMemory,
   IdAllocator.layer,
   NodeCrypto.layer,
+  NodeServices.layer,
 );
 it.effect("resolves the thread baseline after a second root run replaces scope ownership", () =>
   Effect.gen(function* () {
@@ -228,7 +232,6 @@ it.effect("resolves the thread baseline after a second root run replaces scope o
               return Effect.succeed("two-run diff");
             },
           }),
-          NodeServices.layer,
         ),
       ),
     );

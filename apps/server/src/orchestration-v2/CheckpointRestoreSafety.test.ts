@@ -9,7 +9,6 @@ import {
   ProviderThreadId,
   ThreadId,
 } from "@t3tools/contracts";
-import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -18,7 +17,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
-import { isCheckpointRestoreIsolated, planCheckpointRestore } from "./CheckpointRestoreSafety.ts";
+import { isCheckpointRestoreIsolated } from "./CheckpointRestoreSafety.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { CheckpointServiceV2 } from "./CheckpointService.ts";
 import { EventSinkV2 } from "./EventSink.ts";
@@ -27,6 +26,7 @@ import { ProjectionStoreV2, type ProjectionCheckpointRollbackContext } from "./P
 import * as ProjectStore from "./ProjectStore.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyV2 } from "./RuntimePolicy.ts";
+import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
 
 it.effect.each([
   "nested",
@@ -35,8 +35,6 @@ it.effect.each([
   "sibling",
   "shared-provider",
   "conversation",
-  "repository-worktree",
-  ...(symlinksSupported ? (["aliased-repository-worktree"] as const) : []),
 ] as const)("preserves overlapping workspace files, owner=%s", (owner) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -49,15 +47,6 @@ it.effect.each([
     yield* fs.makeDirectory(sibling);
     const otherFile = path.join(nested, "other-thread.txt");
     yield* fs.writeFileString(otherFile, "other thread's uncommitted work");
-    const alias = path.join(parent, "alias");
-    if (owner === "aliased-repository-worktree") yield* fs.symlink(cwd, alias);
-    // A folder thread reused this thread's own checkout as a repository worktree.
-    const repositoryAttachment =
-      owner === "repository-worktree"
-        ? cwd
-        : owner === "aliased-repository-worktree"
-          ? alias
-          : null;
     const threadId = ThreadId.make("restore-current");
     const otherId = ThreadId.make("restore-other");
     const projectId = ProjectId.make("restore-project");
@@ -91,6 +80,7 @@ it.effect.each([
         worktreePath: cwd,
         activeProviderThreadId: providerThreadId,
         modelSelection: { instanceId, model: "test" },
+        deletedAt: null,
       },
       providerThread,
       providerSession: undefined,
@@ -111,6 +101,7 @@ it.effect.each([
           ServerSettings.layerTest(),
           ThreadCommandExecutor.layer,
           IdAllocator.layer,
+          layerNoTaskFolders,
           Layer.mock(GitWorkflowService.GitWorkflowService)({}),
           Layer.mock(ProjectStore.ProjectStoreV2)({
             get: () => Effect.succeedSome({ workspaceRoot: parent } as never),
@@ -131,12 +122,6 @@ it.effect.each([
                 checkpoints: [],
                 checkpointScopes: [],
               }),
-            getThreadRepoWorktreePaths: () =>
-              Effect.succeed(
-                repositoryAttachment === null
-                  ? []
-                  : [{ threadId: otherId, title: "Folder", worktreePath: repositoryAttachment }],
-              ),
             getThreadProviderContext: () =>
               Effect.succeed({
                 thread: otherThread as never,
@@ -159,6 +144,7 @@ it.effect.each([
               }),
           }),
           Layer.mock(CheckpointServiceV2)({
+            discardRepositorySnapshots: () => Effect.void,
             restore: () =>
               Effect.gen(function* () {
                 calls.push("files");
@@ -209,12 +195,12 @@ it.effect("lets rollback recreate a worktree storage cleanup removed", () =>
     const isolated = yield* isCheckpointRestoreIsolated(
       { id: ThreadId.make("restore-removed"), worktreePath },
       { cwd: worktreePath },
+      null,
       {
         fileSystem,
         path,
         projections: {
           getShellSnapshot: () => Effect.succeed({ threads: [], archivedThreads: [] }),
-          getThreadRepoWorktreePaths: () => Effect.succeed([]),
         } as never,
         projects: {} as never,
       },
@@ -223,143 +209,54 @@ it.effect("lets rollback recreate a worktree storage cleanup removed", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-// The service worktree was saved at both turns.
-it.effect.each([
-  {
-    refusal: "the thread worktree's snapshot failed at the target",
-    owner: "thread worktree",
-    target: "error",
-    later: "ready",
-    otherAttached: false,
-    expected: "workspace-unavailable",
-  },
-  {
-    refusal: "the project folder's snapshot failed after the target",
-    owner: "project folder",
-    target: "ready",
-    later: "error",
-    otherAttached: false,
-    expected: "shared-workspace",
-  },
-  {
-    refusal: "the project folder's snapshot failed at the target and a later turn edited it",
-    owner: "project folder",
-    target: "error",
-    later: "ready",
-    otherAttached: false,
-    laterFolderEdit: true,
-    expected: "shared-workspace",
-  },
-  {
-    refusal: "the project folder changed after the target but no later turn listed its files",
-    owner: "project folder",
-    target: "ready",
-    later: "ready",
-    otherAttached: false,
-    workspaceChanged: true,
-    expected: "shared-workspace",
-  },
-  {
-    refusal: "another thread has the removed service worktree attached",
-    owner: "project folder",
-    target: "ready",
-    later: "ready",
-    otherAttached: true,
-    expected: "shared-repository",
-  },
-  ...(symlinksSupported
-    ? ([
+it.effect("counts a task folder's repository worktrees as part of what a restore changes", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-task-folder-" }),
+    );
+    // The worktrees directory is reached through a symlink; the other thread holds the real path.
+    const real = path.join(parent, "real", "task");
+    const named = path.join(parent, "linked", "task");
+    yield* fileSystem.makeDirectory(path.join(real, "shop"), { recursive: true });
+    yield* fileSystem.makeDirectory(path.join(real, "web"));
+    yield* fileSystem.symlink(path.join(parent, "real"), path.join(parent, "linked"));
+    const worktreePath = path.join(named, "shop");
+    const other = {
+      id: ThreadId.make("restore-task-folder-other"),
+      projectId: ProjectId.make("restore-project"),
+      deletedAt: null,
+      worktreePath: path.join(real, "web"),
+      activeRunId: null,
+      lineage: {},
+    };
+    const isolated = (repositories: ReadonlyArray<string>) =>
+      isCheckpointRestoreIsolated(
+        { id: ThreadId.make("restore-task-folder"), worktreePath },
+        { cwd: path.join(real, "shop") },
         {
-          refusal: "another thread has the removed service worktree attached through a link",
-          owner: "project folder",
-          target: "ready",
-          later: "ready",
-          otherAttached: true,
-          attachedThroughLink: true,
-          expected: "shared-repository",
-        },
-      ] as const)
-    : []),
-] as const)(
-  "refuses file restore when $refusal",
-  ({ owner, target: targetStatus, later, otherAttached, expected, ...row }) =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const parent = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-error-" });
-      const worktreePath = path.join(parent, "worktree");
-      const scopeId = CheckpointScopeId.make("restore-error-scope");
-      const repository = {
-        repository: "service",
-        repositoryPath: path.join(parent, "service"),
-        worktreePath: path.join(parent, "service-work"),
-        branch: "work",
-        pathPrefix: "service",
-        ref: "refs/t3/test/service",
-        status: "ready",
-      };
-      const file = (filePath: string) => ({
-        path: filePath,
-        kind: "modified",
-        additions: 1,
-        deletions: 1,
-      });
-      const checkpoint = (
-        ordinal: number,
-        workspaceStatus: "ready" | "error",
-        folderEdit = false,
-      ) =>
-        ({
-          id: CheckpointId.make(`restore-error-checkpoint-${ordinal}`),
-          scopeId,
-          status: "ready",
-          workspaceStatus,
-          ordinalWithinScope: ordinal,
-          ref: `refs/t3/test/workspace-${ordinal}`,
-          repositories: [repository],
-          files: [file("service/index.ts"), ...(folderEdit ? [file("README.md")] : [])],
-        }) as never;
-      const target = checkpoint(1, targetStatus);
-      let attachedPath = repository.worktreePath;
-      if ("attachedThroughLink" in row) {
-        yield* fileSystem.symlink(parent, path.join(parent, "link"));
-        attachedPath = path.join(parent, "link", "service-work");
-      }
-      const plan = yield* planCheckpointRestore(
-        {
-          thread: {
-            id: ThreadId.make("restore-error"),
-            worktreePath: owner === "thread worktree" ? worktreePath : null,
-            repoWorktrees: [],
-          },
-          scope: { id: scopeId, cwd: worktreePath },
-          checkpoint: target,
-          checkpoints: [target, checkpoint(2, later, "laterFolderEdit" in row)],
+          repositories: repositories.map((folder) => ({
+            repositoryPath: "/tracked/web",
+            worktreePath: folder,
+            name: "web",
+          })),
         },
         {
           fileSystem,
           path,
           projections: {
-            getShellSnapshot: () => Effect.succeed({ threads: [], archivedThreads: [] }),
-            // The service worktree folder does not exist.
-            getThreadRepoWorktreePaths: () =>
-              Effect.succeed(
-                otherAttached
-                  ? [
-                      {
-                        threadId: ThreadId.make("other-thread"),
-                        worktreePath: attachedPath,
-                      },
-                    ]
-                  : [],
-              ),
+            getShellSnapshot: () => Effect.succeed({ threads: [other], archivedThreads: [] }),
+            getCheckpointContext: () => Effect.succeed({ checkpointScopes: [] }),
+            getThreadProviderContext: () => Effect.succeed({ providerSessions: [] }),
           } as never,
           projects: {} as never,
-          workspaceChanged: () => Effect.succeed("workspaceChanged" in row),
         },
       );
-      assert.equal(plan._tag, expected);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+
+    assert.isTrue(yield* isolated([]));
+    assert.isFalse(yield* isolated([path.join(named, "web")]));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each([
@@ -392,6 +289,7 @@ it.effect.each([
       const result = yield* isCheckpointRestoreIsolated(
         { id: parentId, worktreePath },
         { cwd: worktreePath },
+        null,
         {
           fileSystem,
           path,
@@ -403,11 +301,156 @@ it.effect.each([
               }),
             getCheckpointContext: () => Effect.succeed({ checkpointScopes: [] }),
             getThreadProviderContext: () => Effect.succeed({ providerSessions: [] }),
-            getThreadRepoWorktreePaths: () => Effect.succeed([]),
           } as never,
           projects: {} as never,
         },
       );
       assert.equal(result, isolated);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { name: "completed child", isolated: true },
+  { name: "completed native child", isolated: true },
+  { name: "native child with running tool", isolated: false },
+  { name: "native child with provider background task", isolated: false },
+  { name: "native child with parent background task", isolated: false },
+  { name: "native child with another provider parent task", isolated: true },
+  { name: "native child grandchild with root background task", isolated: false },
+  { name: "missing task record", isolated: false },
+  { name: "task belongs to another child", isolated: false },
+  { name: "completed child with pending task", isolated: false },
+  { name: "grandchild through fork", isolated: false },
+  { name: "completed grandchild", isolated: true },
+  { name: "unrelated child", isolated: false },
+  { name: "running child", isolated: false },
+  { name: "held queue", isolated: false },
+  { name: "failed child", isolated: false },
+  { name: "cyclic ancestry", isolated: false },
+] as const)("parent file restore with $name: $isolated", ({ name, isolated }) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const worktreePath = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-restore-child-" });
+    const parentId = ThreadId.make("restore-parent");
+    const childId = ThreadId.make("restore-child");
+    const ancestorId = ThreadId.make("restore-ancestor");
+    const child = {
+      id: childId,
+      projectId: ProjectId.make("restore-project"),
+      deletedAt: null,
+      worktreePath,
+      activeRunId: name === "running child" ? "child-run" : null,
+      activityRunStatus: null,
+      latestRunId: name.includes("native child") ? null : "child-run",
+      creationSource: name.includes("native child") ? "provider" : "user",
+      forkedFrom: { type: "node", nodeId: "child-task" },
+      status: name.includes("native child")
+        ? "idle"
+        : name === "running child"
+          ? "running"
+          : name === "failed child"
+            ? "failed"
+            : "completed",
+      pendingRuntimeRequest: null,
+      pendingBackgroundTasks: [],
+      lineage: {
+        parentThreadId:
+          name === "completed grandchild" ||
+          name === "native child grandchild with root background task" ||
+          name === "grandchild through fork" ||
+          name === "cyclic ancestry"
+            ? ancestorId
+            : name === "unrelated child"
+              ? ThreadId.make("another-parent")
+              : parentId,
+        relationshipToParent: "subagent",
+        rootThreadId: parentId,
+      },
+    };
+    const ancestor = {
+      ...child,
+      id: ancestorId,
+      forkedFrom: { type: "node", nodeId: "ancestor-task" },
+      lineage: {
+        ...child.lineage,
+        relationshipToParent: name === "grandchild through fork" ? "fork" : "subagent",
+        parentThreadId: name === "cyclic ancestry" ? childId : parentId,
+      },
+    };
+    const children =
+      name === "completed grandchild" ||
+      name === "native child grandchild with root background task" ||
+      name === "grandchild through fork" ||
+      name === "cyclic ancestry"
+        ? [child, ancestor]
+        : [child];
+    const projections = {
+      getShellSnapshot: () =>
+        Effect.succeed({
+          threads: children,
+          archivedThreads: [],
+        }),
+      getCheckpointContext: () =>
+        Effect.succeed({
+          checkpointScopes: [],
+          runs: name === "held queue" ? [{ status: "queued" }] : [],
+        }),
+      getThreadProviderContext: () => Effect.succeed({ providerSessions: [] }),
+      getThreadRecords: (
+        _threadId: unknown,
+        _fields: readonly string[],
+        filter: { subagentIds?: string[]; turnItemStatuses?: string[] } = {},
+      ) =>
+        Effect.succeed({
+          providerThreads:
+            _threadId === parentId &&
+            (name.includes("parent") ||
+              name === "native child grandchild with root background task") &&
+            name.includes("native child")
+              ? [
+                  {
+                    providerInstanceId:
+                      name === "native child with another provider parent task"
+                        ? "other-provider"
+                        : "claude",
+                    status: "idle",
+                    pendingBackgroundTasks: [{ taskId: "background", kind: "command" }],
+                  },
+                ]
+              : name === "native child with provider background task"
+                ? [{ status: "idle", pendingBackgroundTasks: [{ taskId: "background" }] }]
+                : [],
+          turnItems:
+            filter.turnItemStatuses !== undefined && name === "native child with running tool"
+              ? [{ type: "command_execution", status: "running" }]
+              : [],
+          subagents:
+            name === "missing task record"
+              ? []
+              : [
+                  {
+                    id: filter.subagentIds?.[0],
+                    providerInstanceId: "claude",
+                    nativeTaskRef: { nativeId: "native-task" },
+                    childThreadId:
+                      name === "task belongs to another child"
+                        ? "another-child"
+                        : filter.subagentIds?.[0] === "ancestor-task"
+                          ? ancestorId
+                          : childId,
+                    origin: name.includes("native child") ? "provider_native" : "app_owned",
+                    status: name === "completed child with pending task" ? "running" : "completed",
+                  },
+                ],
+        }),
+    };
+    const result = yield* isCheckpointRestoreIsolated(
+      { id: parentId, worktreePath },
+      { cwd: worktreePath },
+      null,
+      { fileSystem, path, projections: projections as never, projects: {} as never },
+    );
+    assert.equal(result, isolated);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

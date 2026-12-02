@@ -4,11 +4,12 @@ import type {
   CheckpointScopeId,
   MessageId,
   OrchestrationV2CheckpointFileTotals,
-  OrchestrationV2CheckpointRepository,
   OrchestrationV2ThreadProjection,
   RunId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+
+import { deriveTurnRepositoryChanges, type TurnRepositoryChanges } from "./threadRepositories.ts";
 
 export interface ThreadCheckpointSummary {
   readonly checkpointId?: CheckpointId;
@@ -17,7 +18,7 @@ export interface ThreadCheckpointSummary {
   readonly checkpointTurnCount: number;
   readonly checkpointRef: CheckpointRef;
   readonly status: "ready" | "missing" | "error" | "stale";
-  /** A prefix of the changed files when `filesTotal` is set; see `checkpointFileTotals`. */
+  /** A prefix of the changed files when `filesTotal` is set; see `changedFileTotals`. */
   readonly files: ReadonlyArray<{
     readonly path: string;
     readonly kind: string;
@@ -25,41 +26,26 @@ export interface ThreadCheckpointSummary {
     readonly deletions: number;
   }>;
   readonly filesTotal?: OrchestrationV2CheckpointFileTotals;
-  /** Repository worktrees in this turn; their paths in `files` start with each `pathPrefix`. */
-  readonly repositories?: ReadonlyArray<OrchestrationV2CheckpointRepository>;
+  /**
+   * Tracked repositories this turn changed, by name; set only when there are any. `files` above
+   * stays the thread folder's own, so a turn can have repositories while `status` is `missing`.
+   */
+  readonly repositories?: ReadonlyArray<TurnRepositoryChanges>;
   readonly assistantMessageId: MessageId | null;
   readonly completedAt: string;
 }
 
-/**
- * Where a path from a checkpoint's files or diff lives: in a repository
- * worktree when it starts with that worktree's prefix, otherwise in the
- * thread's own workspace.
- */
-export function resolveCheckpointFilePath(
-  repositories:
-    | ReadonlyArray<Pick<OrchestrationV2CheckpointRepository, "pathPrefix" | "worktreePath">>
-    | undefined,
-  filePath: string,
-): { readonly worktreePath: string; readonly relativePath: string } | null {
-  let match: { readonly worktreePath: string; readonly relativePath: string } | null = null;
-  let matchedLength = -1;
-  for (const repository of repositories ?? []) {
-    const prefix = `${repository.pathPrefix}/`;
-    if (filePath.startsWith(prefix) && prefix.length > matchedLength) {
-      matchedLength = prefix.length;
-      match = {
-        worktreePath: repository.worktreePath,
-        relativePath: filePath.slice(prefix.length),
-      };
-    }
-  }
-  return match;
-}
-
 export function deriveThreadCheckpointSummaries(
-  projection: Pick<OrchestrationV2ThreadProjection, "checkpoints" | "messages">,
+  projection: Pick<OrchestrationV2ThreadProjection, "checkpoints" | "messages"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "checkpointScopes">>,
 ): ReadonlyArray<ThreadCheckpointSummary> {
+  const repositoriesByRun =
+    projection.checkpointScopes === undefined
+      ? undefined
+      : deriveTurnRepositoryChanges({
+          checkpoints: projection.checkpoints,
+          checkpointScopes: projection.checkpointScopes,
+        });
   let assistantMessageIdsByRun: Map<RunId, MessageId | null | undefined> | undefined;
   let nextMessageIndex = -1;
   return projection.checkpoints.flatMap((checkpoint) => {
@@ -89,6 +75,7 @@ export function deriveThreadCheckpointSummaries(
       }
     }
     const assistantMessageId = assistantMessageIdsByRun.get(checkpoint.runId) ?? null;
+    const repositories = repositoriesByRun?.get(checkpoint.runId);
     return [
       {
         checkpointId: checkpoint.id,
@@ -99,23 +86,10 @@ export function deriveThreadCheckpointSummaries(
         status: checkpoint.status,
         files: checkpoint.files,
         ...(checkpoint.filesTotal === undefined ? {} : { filesTotal: checkpoint.filesTotal }),
-        ...(checkpoint.repositories === undefined ? {} : { repositories: checkpoint.repositories }),
+        ...(repositories === undefined ? {} : { repositories }),
         assistantMessageId,
         completedAt: DateTime.formatIso(checkpoint.capturedAt),
       },
     ];
   });
-}
-
-export function checkpointFileTotals(
-  checkpoint: Pick<ThreadCheckpointSummary, "files" | "filesTotal">,
-): OrchestrationV2CheckpointFileTotals {
-  if (checkpoint.filesTotal !== undefined) return checkpoint.filesTotal;
-  let additions = 0;
-  let deletions = 0;
-  for (const file of checkpoint.files) {
-    additions += file.additions;
-    deletions += file.deletions;
-  }
-  return { count: checkpoint.files.length, additions, deletions };
 }

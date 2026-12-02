@@ -51,8 +51,12 @@ export function getThreadErrorBannerMessage(error: string): string {
     : error;
 }
 
-export function getThreadErrorBannerKey(threadKey: string, error: string | null): string | null {
-  return error === null ? null : `${threadKey}\u0000${error}`;
+export function getThreadErrorBannerKey(
+  threadKey: string,
+  error: string | null,
+  source: string | null = null,
+): string | null {
+  return error === null ? null : `${threadKey}\u0000${source ?? ""}\u0000${error}`;
 }
 
 export function shouldShowThreadErrorBanner(
@@ -80,14 +84,11 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
   onDismiss,
   errorClass,
   errorCode,
-  action,
 }: {
   error: string | null;
   errorClass?: OrchestrationV2ProviderFailureClass | null;
   errorCode?: string | null;
   onDismiss?: () => void;
-  /** Lets the user act on the error, such as trying the failed step again. */
-  action?: { readonly label: string; readonly onClick: () => void } | null;
 }) {
   const gt = useGT();
   if (!error) return null;
@@ -110,9 +111,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
               </p>
               {workspaceLimit ? (
                 <p>
-                  {gt(
-                    "You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.",
-                  )}
+                  {gt`You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.`}
                 </p>
               ) : null}
             </div>
@@ -120,7 +119,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
             <ExpandableText text={error} collapsedText={getThreadErrorBannerMessage(error)} />
           )}
         </AlertDescription>
-        {(chatGptLimit || onDismiss || action) && (
+        {(chatGptLimit || onDismiss) && (
           <AlertAction>
             {workspaceLimit ? (
               <Button variant="default" size="sm" onClick={copyAdminRequest}>
@@ -129,16 +128,11 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
             ) : chatGptLimit ? (
               <ChatGptUsageButton variant="default" size="sm" />
             ) : null}
-            {action ? (
-              <Button variant="outline" size="xs" onClick={action.onClick}>
-                {action.label}
-              </Button>
-            ) : null}
             {onDismiss ? (
               <Button
                 variant="ghost"
                 size="icon-xs"
-                aria-label={gt("Dismiss error")}
+                aria-label={gt`Dismiss error`}
                 onClick={onDismiss}
               >
                 <XIcon />
