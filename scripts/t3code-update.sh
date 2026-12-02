@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Merge the latest official T3 Code main into our fork, build the macOS arm64
-# desktop app, and install it over
-# /Applications/T3 Code (Beta).app.
-# Usage: t3code-update.sh [--force]   (--force rebuilds even if already up to date)
+# Build the checked-out commit and install the macOS arm64 desktop app.
+# Usage: t3code-update.sh [--force] [--sync]
+# --force rebuilds even if already installed. --sync updates main before building.
 set -euo pipefail
 
 # The checkout this script sits in, or $T3CODE_REPO (cloned there when missing).
@@ -14,13 +13,22 @@ UPSTREAM_URL=https://github.com/pingdotgg/t3code.git
 APP="/Applications/T3 Code (Beta).app"
 CACHE="$HOME/.local/share/t3code-fork"
 MONITOR_DST="$REPO/native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor"
-FORCE=${1:-}
+FORCE=false
+SYNC=false
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=true ;;
+    --sync) SYNC=true ;;
+    *) echo "Usage: t3code-update.sh [--force] [--sync]" >&2; exit 2 ;;
+  esac
+done
 FORK_REMOTE=mine
 FORK_FETCH_URL=https://github.com/pnimish/t3code.git    # public, so any Mac can fetch
 FORK_PUSH_URL=git@github_pnimish:pnimish/t3code.git    # needs the github_pnimish ~/.ssh/config alias
 
 # Offer to publish only after this commit has built and installed successfully.
 offer_push() {
+  [[ "$SYNC" == true ]] || return 0
   if ! git fetch -q "$FORK_REMOTE" "$LOCAL_BRANCH"; then
     echo "Could not refresh $FORK_REMOTE/$LOCAL_BRANCH; skipped push." >&2
     return 0
@@ -46,43 +54,42 @@ offer_push() {
 cd "$REPO"
 mkdir -p "$CACHE"
 
-# 1. Sync our fork and merge official upstream.
+# 1. Build the current checkout. Update main only when explicitly requested.
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "Local changes in $REPO — commit/stash them first." >&2; exit 1
 fi
-git fetch "$UPSTREAM_URL" "refs/heads/main:$UPSTREAM_REF"
-# A fresh checkout (another Mac) has neither the fork remote nor our branch yet.
-if ! git remote get-url "$FORK_REMOTE" >/dev/null 2>&1; then
-  git remote add "$FORK_REMOTE" "$FORK_FETCH_URL"
-fi
-if ! git config --get "remote.$FORK_REMOTE.pushurl" >/dev/null; then
-  git remote set-url --push "$FORK_REMOTE" "$FORK_PUSH_URL"
-fi
-git fetch "$FORK_REMOTE" "$LOCAL_BRANCH"
-FORK_BASE=$(git rev-parse "refs/remotes/$FORK_REMOTE/$LOCAL_BRANCH")
-if ! git rev-parse -q --verify "refs/heads/$LOCAL_BRANCH" >/dev/null; then
-  git branch --track "$LOCAL_BRANCH" "$FORK_REMOTE/$LOCAL_BRANCH"
-fi
-git switch -q "$LOCAL_BRANCH"
-# Include commits pushed from another checkout before replaying our changes.
-if ! git merge --ff-only --quiet "$FORK_REMOTE/$LOCAL_BRANCH"; then
-  echo "$LOCAL_BRANCH and $FORK_REMOTE/$LOCAL_BRANCH have diverged; reconcile them by hand, then rerun." >&2
-  exit 1
-fi
-git branch --set-upstream-to="$FORK_REMOTE/$LOCAL_BRANCH" "$LOCAL_BRANCH" >/dev/null
-OLD=$(git rev-parse HEAD)
-if ! git merge --no-edit "$UPSTREAM_REF"; then
-  echo "Could not merge upstream/main. Resolve any merge conflicts and commit, then rerun." >&2
-  exit 1
+if [[ "$SYNC" == true ]]; then
+  if [[ "$(git branch --show-current)" != "$LOCAL_BRANCH" ]]; then
+    echo "--sync requires $LOCAL_BRANCH to be checked out." >&2
+    exit 1
+  fi
+  git fetch "$UPSTREAM_URL" "refs/heads/main:$UPSTREAM_REF"
+  if ! git remote get-url "$FORK_REMOTE" >/dev/null 2>&1; then
+    git remote add "$FORK_REMOTE" "$FORK_FETCH_URL"
+  fi
+  if ! git config --get "remote.$FORK_REMOTE.pushurl" >/dev/null; then
+    git remote set-url --push "$FORK_REMOTE" "$FORK_PUSH_URL"
+  fi
+  git fetch "$FORK_REMOTE" "$LOCAL_BRANCH"
+  FORK_BASE=$(git rev-parse "refs/remotes/$FORK_REMOTE/$LOCAL_BRANCH")
+  if ! git merge --ff-only --quiet "$FORK_BASE"; then
+    echo "$LOCAL_BRANCH and $FORK_REMOTE/$LOCAL_BRANCH have diverged; reconcile them by hand, then rerun." >&2
+    exit 1
+  fi
+  git branch --set-upstream-to="$FORK_REMOTE/$LOCAL_BRANCH" "$LOCAL_BRANCH" >/dev/null
+  if ! git merge --no-edit "$UPSTREAM_REF"; then
+    echo "Could not merge upstream/main. Resolve any merge conflicts and commit, then rerun." >&2
+    exit 1
+  fi
 fi
 NEW=$(git rev-parse HEAD)
 LAST_BUILT=$(cat "$CACHE/last-built" 2>/dev/null || true)
-if [[ "$NEW" == "$LAST_BUILT" && "$FORCE" != "--force" ]]; then
-  echo "Already built and installed $(git log -1 --format='%h %s' "$NEW")."; offer_push; exit 0
+if [[ "$NEW" == "$LAST_BUILT" && "$FORCE" != true ]]; then
+  echo "Already built and installed $(git log -1 --format='%h %s' "$NEW")."
+  offer_push
+  exit 0
 fi
-echo "Updated $(git rev-parse --short "$OLD") -> $(git log -1 --format='%h %ci %s')"
-echo "Local commits on top of upstream/main:"
-git log --oneline "upstream/main..HEAD"
+echo "Building $(git log -1 --format='%h %s' "$NEW")"
 
 # 2. Resource monitor: reuse a prebuilt binary instead of compiling Rust.
 if [[ ! -x "$CACHE/t3-resource-monitor" ]]; then
