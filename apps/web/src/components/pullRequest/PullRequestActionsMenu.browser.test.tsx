@@ -24,6 +24,14 @@ vi.mock(import("~/state/server"), async () => {
   const { Atom } = await import("effect/reactivity");
   return { primaryServerKeybindingsAtom: Atom.make([]) } as never;
 });
+vi.mock(
+  import("~/state/entities"),
+  () => ({ useServerConfigs: () => new Map(), useThreadShell: () => null }) as never,
+);
+vi.mock(
+  import("~/state/threads"),
+  () => ({ threadEnvironment: { watchPullRequest: {} } }) as never,
+);
 vi.mock(import("~/browser/useOpenLink"), () => ({ useOpenLink: () => async () => {} }));
 vi.mock(import("./PullRequestThreadLinks"), () => ({ PullRequestThreadLinks: () => null }));
 vi.mock(
