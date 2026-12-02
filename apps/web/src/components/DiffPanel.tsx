@@ -7,7 +7,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   CHECKPOINT_DIFF_TRUNCATED_MARKER,
   type ReviewBranchCommitsResult,
@@ -348,7 +348,11 @@ export default function DiffPanel({
     folders: projectFoldersQuery.data?.folders ?? null,
     threadCwd: activeCwd ?? null,
   });
-  const [gitRepositoryPath, setGitRepositoryPath] = useState<string | null>(null);
+  const gitRepositoryPath = useDiffPanelStore((state) =>
+    panelThreadRef
+      ? (state.gitRepositoryPathByThreadKey[scopedThreadKey(panelThreadRef)] ?? null)
+      : null,
+  );
   const gitRepository = resolveThreadGitRepository({
     repositories: gitRepositories,
     selectedPath: gitRepositoryPath,
@@ -1022,7 +1026,8 @@ export default function DiffPanel({
   const selectGitRepository = (value: string) => {
     const nextPath = value === THREAD_FOLDER ? null : value;
     if (nextPath === (gitRepository?.repositoryPath ?? null)) return;
-    setGitRepositoryPath(nextPath);
+    if (!panelThreadRef) return;
+    useDiffPanelStore.getState().selectGitRepository(panelThreadRef, nextPath);
     // A commit or base ref of the repository being left means nothing in the next one.
     if (selectedCommitSha === null && rememberedBaseRef === null) return;
     selectBranchBaseRef(null);

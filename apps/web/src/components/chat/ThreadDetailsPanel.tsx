@@ -201,7 +201,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             (folderIsRepo || (!tracksFolders && taskFolder === null)) &&
             (visible.gitActions || (visible.changes && folderIsRepo)),
           // Also for a project that tracks nothing: a thread can change a submodule.
-          repositories: offersGit && density !== "essential" && visible.gitActions,
+          repositories:
+            offersGit && density !== "essential" && (visible.gitActions || visible.changes),
         };
         const blocks: Record<ThreadDetailsBlockId, ReactNode> = {
           environment: show.environment ? (
@@ -285,6 +286,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               onTaskFolderChange={taskFolderQuery.refresh}
               explainsEmpty={!folderIsRepo}
               showActions={visible.gitActions}
+              showChanges={visible.changes}
             />
           ) : null,
           servers:

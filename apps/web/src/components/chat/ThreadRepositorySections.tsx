@@ -38,6 +38,8 @@ import { filesystemEnvironment, useFilesystemReadAccess } from "~/state/filesyst
 import { useEnvironmentQuery } from "~/state/query";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { vcsEnvironment } from "~/state/vcs";
+import { useDiffPanelStore } from "~/diffPanelStore";
+import { useRightPanelStore } from "~/rightPanelStore";
 import { useThreadRepositoryPins, useThreadRepositoryPinsStore } from "~/threadRepositoryPinsStore";
 
 import { GitActionsControl } from "../GitActionsControl";
@@ -68,6 +70,7 @@ interface ThreadRepositorySectionsProps {
   /** Says so when no repository is listed, instead of leaving the section blank. */
   explainsEmpty: boolean;
   showActions: boolean;
+  showChanges: boolean;
 }
 
 const RepositorySection = memo(function RepositorySection(props: {
@@ -80,6 +83,7 @@ const RepositorySection = memo(function RepositorySection(props: {
   overflow: boolean;
   owner: { readonly threadId?: ThreadId; readonly projectId?: ProjectId };
   showActions: boolean;
+  showChanges: boolean;
   onToggle: (key: string) => void;
   onRemove: (key: string) => void;
 }) {
@@ -149,7 +153,13 @@ const RepositorySection = memo(function RepositorySection(props: {
             threadRef={props.threadRef}
             owner={props.owner}
             showActions={props.showActions}
-            showChanges={false}
+            showChanges={props.showChanges}
+            onOpenChanges={() => {
+              const diffs = useDiffPanelStore.getState();
+              diffs.selectGitRepository(props.threadRef, props.sectionKey);
+              diffs.selectBranchBaseRef(props.threadRef, null);
+              useRightPanelStore.getState().open(props.threadRef, "diff");
+            }}
           />
           {props.removable ? (
             <ThreadDetailsControl
@@ -299,6 +309,7 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
       overflow={index >= THREAD_REPOSITORY_SECTIONS_VISIBLE}
       owner={owner}
       showActions={props.showActions}
+      showChanges={props.showChanges}
       onToggle={toggle}
       onRemove={remove}
     />

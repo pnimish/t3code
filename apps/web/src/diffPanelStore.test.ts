@@ -14,8 +14,31 @@ describe("diffPanelStore", () => {
     useDiffPanelStore.setState({
       byThreadKey: {},
       branchBaseRefByThreadKey: {},
+      gitRepositoryPathByThreadKey: {},
     });
     useDiffPanelSessionStore.setState({ collapsedFileKeysByScopeKey: {} });
+  });
+
+  it("opens local repository changes independently for each thread before a PR exists", () => {
+    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
+    const other = { ...ref, threadId: ThreadId.make("other") };
+    const store = useDiffPanelStore.getState();
+    store.selectTurn(ref, RunId.make("run"));
+    store.selectGitRepository(ref, "/work/auth");
+    store.selectGitScope(ref, "branch");
+    store.selectGitRepository(other, "/work/fbs");
+    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toEqual({
+      kind: "branch",
+      baseRef: null,
+    });
+    expect(useDiffPanelStore.getState().gitRepositoryPathByThreadKey).toEqual({
+      [scopedThreadKey(ref)]: "/work/auth",
+      [scopedThreadKey(other)]: "/work/fbs",
+    });
+    store.removeThread(ref);
+    expect(useDiffPanelStore.getState().gitRepositoryPathByThreadKey).toEqual({
+      [scopedThreadKey(other)]: "/work/fbs",
+    });
   });
 
   it("keeps a tool call selection independent of checkpoints and allows returning to Git changes", () => {

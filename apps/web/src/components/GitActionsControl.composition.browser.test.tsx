@@ -1,11 +1,15 @@
 import {
   EnvironmentId,
+  CheckpointScopeId,
+  NodeId,
+  ProjectId,
   SourceControlProviderKind,
   ThreadId,
   type VcsStatusResult,
 } from "@t3tools/contracts";
 import type { RunVcsStackedActionInput } from "@t3tools/client-runtime/state/vcs";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import { expect, it, vi } from "vite-plus/test";
@@ -13,6 +17,36 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
 import { GitActionsControl, PublishRepositoryDialog } from "./GitActionsControl";
+import { ThreadRepositorySections } from "./chat/ThreadRepositorySections";
+import { useDiffPanelStore } from "~/diffPanelStore";
+import { selectActiveRightPanel, useRightPanelStore } from "~/rightPanelStore";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+
+vi.mock("~/state/entities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/entities")>()),
+  useQuietThreadProjection: () => ({
+    projection: {
+      checkpoints: [],
+      checkpointScopes: [
+        {
+          id: CheckpointScopeId.make("auth"),
+          threadId: ThreadId.make("local-changes"),
+          runId: null,
+          nodeId: NodeId.make("node"),
+          parentScopeId: null,
+          providerThreadId: null,
+          kind: "manual",
+          ordinalWithinParent: 0,
+          advancesAppRunCount: false,
+          cwd: "/work/auth",
+          repositoryPath: "/work/auth",
+          label: "auth",
+          createdAt: DateTime.makeUnsafe("2026-12-02T00:00:00Z"),
+        },
+      ],
+    },
+  }),
+}));
 
 const publish = vi.hoisted(() => ({ run: vi.fn() }));
 const commit = vi.hoisted(() => ({
@@ -69,6 +103,57 @@ function setup() {
   publish.run.mockReset();
   publish.run.mockReturnValue(new Promise(() => {}));
 }
+
+it("opens a repository's local changes from a plain-folder thread before its turn completes", async () => {
+  setup();
+  commit.status = {
+    isRepo: true,
+    hasPrimaryRemote: false,
+    isDefaultRef: false,
+    refName: "feature",
+    hasWorkingTreeChanges: true,
+    workingTree: {
+      files: [{ path: "local.txt", insertions: 1, deletions: 0 }],
+      insertions: 1,
+      deletions: 0,
+    },
+    hasUpstream: false,
+    aheadCount: 0,
+    behindCount: 0,
+    pr: null,
+  };
+  const threadRef = {
+    environmentId: EnvironmentId.make("test"),
+    threadId: ThreadId.make("local-changes"),
+  };
+  const key = scopedThreadKey(threadRef);
+  useDiffPanelStore.setState({
+    byThreadKey: {},
+    branchBaseRefByThreadKey: {},
+    gitRepositoryPathByThreadKey: {},
+  });
+  await using _screen = await render(
+    <ThreadRepositorySections
+      environmentId={threadRef.environmentId}
+      threadId={threadRef.threadId}
+      projectId={ProjectId.make("project")}
+      isServerThread
+      threadCwd="/work"
+      taskFolder={null}
+      reachesTracked={false}
+      onTaskFolderChange={() => {}}
+      explainsEmpty
+      showActions={false}
+      showChanges
+    />,
+  );
+  const repository = page.getByRole("group", { name: "Repository auth" });
+  await repository.getByRole("button", { name: /auth/ }).click();
+  await repository.getByRole("button", { name: /Changes/ }).click();
+  expect(useDiffPanelStore.getState().gitRepositoryPathByThreadKey[key]).toBe("/work/auth");
+  expect(useDiffPanelStore.getState().byThreadKey[key]).toEqual({ kind: "branch", baseRef: null });
+  expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef)).toBe("diff");
+});
 
 it("keeps composition Enter in the repository path from publishing", async () => {
   setup();
