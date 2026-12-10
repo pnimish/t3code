@@ -63,7 +63,7 @@ if [[ "$SYNC" == true ]]; then
     echo "--sync requires $LOCAL_BRANCH to be checked out." >&2
     exit 1
   fi
-  git fetch "$UPSTREAM_URL" "refs/heads/main:$UPSTREAM_REF"
+  git fetch --no-tags "$UPSTREAM_URL" "refs/heads/main:$UPSTREAM_REF"
   if ! git remote get-url "$FORK_REMOTE" >/dev/null 2>&1; then
     git remote add "$FORK_REMOTE" "$FORK_FETCH_URL"
   fi
@@ -86,6 +86,7 @@ NEW=$(git rev-parse HEAD)
 LAST_BUILT=$(cat "$CACHE/last-built" 2>/dev/null || true)
 if [[ "$NEW" == "$LAST_BUILT" && "$FORCE" != true ]]; then
   echo "Already built and installed $(git log -1 --format='%h %s' "$NEW")."
+  [[ "$SYNC" == true ]] || echo "Run with --sync to merge new upstream commits first."
   offer_push
   exit 0
 fi
