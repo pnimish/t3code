@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the checked-out commit and install the macOS arm64 desktop app.
 # Usage: t3code-update.sh [--force] [--sync]
-# --force rebuilds even if already installed. --sync updates main before building.
+# --force rebuilds even if already installed.
+# --sync updates main, asks before building, and offers to push after install.
 set -euo pipefail
 
 # The checkout this script sits in, or $T3CODE_REPO (cloned there when missing).
@@ -25,6 +26,22 @@ done
 FORK_REMOTE=mine
 FORK_FETCH_URL=https://github.com/pnimish/t3code.git    # public, so any Mac can fetch
 FORK_PUSH_URL=git@github_pnimish:pnimish/t3code.git    # needs the github_pnimish ~/.ssh/config alias
+
+# A clean --sync merge is not a request to install. Ask before the build starts.
+confirm_build() {
+  [[ "$SYNC" == true ]] || return 0
+  local subject answer
+  subject=$(git log -1 --format='%h %s')
+  if [[ ! -t 0 ]]; then
+    echo "Upstream merged cleanly ($subject). Not a terminal, so not building." >&2
+    exit 0
+  fi
+  if read -r -p "Upstream merged cleanly ($subject). Build and install? [y/N] " answer && [[ "$answer" =~ ^[Yy]$ ]]; then
+    return 0
+  fi
+  echo "Skipped build."
+  exit 0
+}
 
 # Offer to publish only after this commit has built and installed successfully.
 offer_push() {
@@ -90,6 +107,7 @@ if [[ "$NEW" == "$LAST_BUILT" && "$FORCE" != true ]]; then
   offer_push
   exit 0
 fi
+confirm_build
 echo "Building $(git log -1 --format='%h %s' "$NEW")"
 
 # 2. Resource monitor: reuse a prebuilt binary instead of compiling Rust.
